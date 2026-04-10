@@ -1,0 +1,1165 @@
+import tkinter as tk
+from tkinter import ttk, messagebox
+import random
+import time
+import threading
+
+# ─── Constants ───────────────────────────────────────────────────────────────
+
+CONCENTRATIONS = ["Air", "100 ppm", "1000 ppm", "5000 ppm", "1%", "2%"]
+FLOW_RATES     = list(range(100, 1100, 100))
+TIME_UNITS     = ["seconds", "minutes", "hours"]
+
+COLORS = {
+    "bg":            "#F5F7FA",
+    "panel":         "#FFFFFF",
+    "border":        "#E2E8F0",
+    "accent":        "#3B82F6",
+    "accent_dark":   "#1D4ED8",
+    "accent_light":  "#DBEAFE",
+    "success":       "#10B981",
+    "warning":       "#F59E0B",
+    "danger":        "#EF4444",
+    "text":          "#1E293B",
+    "text_muted":    "#64748B",
+    "header_bg":     "#1E293B",
+    "header_fg":     "#F8FAFC",
+    "tag_bg":        "#EFF6FF",
+    "tag_fg":        "#1D4ED8",
+    "row_alt":       "#F8FAFC",
+    "green_light":   "#D1FAE5",
+    "green_dark":    "#065F46",
+    "warn_bg":       "#FFFBEB",
+    "warn_border":   "#FCD34D",
+    "warn_text":     "#92400E",
+    "err_bg":        "#FEF2F2",
+    "err_border":    "#FCA5A5",
+    "err_text":      "#991B1B",
+    "calc_bg":       "#F0F9FF",
+    "calc_border":   "#BAE6FD",
+    "calc_title":    "#0369A1",
+    "buffer_bg":     "#FFF7ED",
+    "buffer_border": "#FB923C",
+    "buffer_fg":     "#9A3412",
+    "buffer_badge":  "#FED7AA",
+}
+
+FONT_TITLE  = ("Segoe UI", 13, "bold")
+FONT_HEADER = ("Segoe UI", 9,  "bold")
+FONT_BODY   = ("Segoe UI", 9)
+FONT_SMALL  = ("Segoe UI", 8)
+FONT_MONO   = ("Consolas",  9)
+FONT_BIG    = ("Segoe UI", 11, "bold")
+FONT_XLARGE = ("Segoe UI", 20, "bold")
+
+# ─── Unit helpers  (everything stored / compared in whole seconds) ────────────
+
+def to_seconds_float(value: float, unit: str) -> float:
+    """Convert to seconds as a float."""
+    if unit == "minutes":
+        return value * 60.0
+    elif unit == "hours":
+        return value * 3600.0
+    return float(value)                 # already seconds
+
+
+def to_seconds_int(value: float, unit: str) -> int:
+    """Convert to whole seconds (minimum 1)."""
+    return max(1, int(round(to_seconds_float(value, unit))))
+
+
+def fmt_sec(secs: int) -> str:
+    """Human-readable duration string from whole seconds."""
+    if secs < 60:
+        return f"{secs} sec"
+    elif secs < 3600:
+        m, s = divmod(secs, 60)
+        return f"{m} min {s} sec" if s else f"{m} min"
+    else:
+        h, rem = divmod(secs, 3600)
+        m = rem // 60
+        return f"{h} hr {m} min" if m else f"{h} hr"
+
+
+# ─── Validation  (all comparisons in whole seconds) ──────────────────────────
+
+class ValidationResult:
+    def __init__(self):
+        self.errors   = []
+        self.warnings = []
+
+    @property
+    def ok(self):
+        return not self.errors
+
+
+def validate_inputs(total_raw,   total_unit,
+                    minseg_raw,  minseg_unit,
+                    maxseg_raw,  maxseg_unit,
+                    airinit_raw, airinit_unit,
+                    conc_list, flow_mode, flow_vary) -> ValidationResult:
+    r = ValidationResult()
+
+    # ── 1. Parse raw strings ──────────────────────────────────────────────
+    parsed = {}
+    fields = [
+        ("total",   total_raw,   total_unit,   "Total duration"),
+        ("minseg",  minseg_raw,  minseg_unit,  "Min segment"),
+        ("maxseg",  maxseg_raw,  maxseg_unit,  "Max segment"),
+        ("airinit", airinit_raw, airinit_unit, "Air purge duration"),
+    ]
+    for key, raw, unit, label in fields:
+        try:
+            v = float(raw)
+            if v <= 0:
+                raise ValueError
+        except (ValueError, TypeError):
+            r.errors.append(f"'{label}' must be a positive number (got: '{raw}').")
+            continue
+        secs = to_seconds_int(v, unit)
+        parsed[key] = secs
+
+    if r.errors:          # can't proceed without valid numbers
+        return r
+
+    total_s   = parsed["total"]
+    minseg_s  = parsed["minseg"]
+    maxseg_s  = parsed["maxseg"]
+    airinit_s = parsed["airinit"]
+
+    # ── 2. Min / Max segment relationship ────────────────────────────────
+    if minseg_s > maxseg_s:
+        r.errors.append(
+            f"Min segment ({fmt_sec(minseg_s)}) is larger than "
+            f"Max segment ({fmt_sec(maxseg_s)}). "
+            f"Set Max \u2265 Min.")
+        return r                        # rest depends on this being sane
+
+    if minseg_s == maxseg_s:
+        r.warnings.append(
+            f"Min segment = Max segment = {fmt_sec(minseg_s)}. "
+            f"Every step will be exactly that duration.")
+
+    # ── 3. Max segment vs total ───────────────────────────────────────────
+    if maxseg_s > total_s:
+        r.warnings.append(
+            f"Max segment ({fmt_sec(maxseg_s)}) exceeds total duration "
+            f"({fmt_sec(total_s)}). It will be clamped to the available time.")
+
+    # ── 4. Air purge vs total ─────────────────────────────────────────────
+    if airinit_s >= total_s:
+        r.errors.append(
+            f"Air purge ({fmt_sec(airinit_s)}) \u2265 total test time "
+            f"({fmt_sec(total_s)}). No time remains for test steps. "
+            f"Reduce the purge or increase total time.")
+        return r
+
+    remaining_s = total_s - airinit_s
+
+    # ── 5. Can at least one step fit? ────────────────────────────────────
+    if remaining_s < minseg_s:
+        r.errors.append(
+            f"After the air purge ({fmt_sec(airinit_s)}), only "
+            f"{fmt_sec(remaining_s)} remains \u2014 less than Min segment "
+            f"({fmt_sec(minseg_s)}). Cannot fit even one step.\n"
+            f"Try reducing Air purge, Min segment, or increasing Total duration.")
+        return r
+
+    # ── 6. Large purge ratio ──────────────────────────────────────────────
+    purge_pct = airinit_s / total_s * 100
+    if purge_pct > 75:
+        r.warnings.append(
+            f"Air purge ({fmt_sec(airinit_s)}) occupies "
+            f"{purge_pct:.0f}% of total time. "
+            f"Only {fmt_sec(remaining_s)} available for random steps.")
+
+    # ── 7. Very short total ───────────────────────────────────────────────
+    if total_s < 60:
+        r.warnings.append(
+            f"Total duration is very short ({fmt_sec(total_s)}). "
+            f"Consider a longer test for meaningful results.")
+
+    # ── 8. Selections ─────────────────────────────────────────────────────
+    if not conc_list:
+        r.errors.append("No concentrations selected. Check at least one.")
+
+    if flow_mode == "varying" and not flow_vary:
+        r.errors.append("Varying flow selected but no flow rates are checked.")
+
+    return r
+
+
+# ─── Sequence Generator  (works in whole seconds) ─────────────────────────────
+
+def generate_test_sequence(total_sec, conc_list, flow_mode,
+                            fixed_flow, flow_vary_list,
+                            min_seg_s, max_seg_s,
+                            air_initial_s, air_probability):
+    """
+    Produces a list of steps that sum exactly to total_sec.
+    Each step has duration_sec (integer seconds).
+    Any leftover < min_seg_s is emitted as a labelled 'buffer' Air step.
+    """
+    sequence  = []
+    remaining = total_sec
+
+    # ── Fixed initial Air purge ───────────────────────────────────────────
+    if air_initial_s > 0 and remaining > 0:
+        dur  = min(air_initial_s, remaining)
+        flow = fixed_flow if flow_mode == "fixed" else random.choice(flow_vary_list)
+        sequence.append({
+            "concentration": "Air",
+            "flow_rate":     flow,
+            "duration_sec":  dur,
+            "fixed_start":   True,
+            "is_buffer":     False,
+        })
+        remaining -= dur
+
+    non_air = [c for c in conc_list if c != "Air"]
+
+    def pick_conc():
+        if not non_air:
+            return "Air"
+        if "Air" not in conc_list:
+            return random.choice(non_air)
+        return "Air" if random.random() < air_probability else random.choice(non_air)
+
+    # ── Random steps ─────────────────────────────────────────────────────
+    while remaining > 0:
+        if remaining < min_seg_s:
+            # Leftover too small → buffer step
+            flow = fixed_flow if flow_mode == "fixed" else random.choice(flow_vary_list)
+            sequence.append({
+                "concentration": "Air",
+                "flow_rate":     flow,
+                "duration_sec":  remaining,
+                "fixed_start":   False,
+                "is_buffer":     True,
+            })
+            break
+
+        cap     = min(max_seg_s, remaining)
+        seg     = random.randint(min_seg_s, cap)
+        leftover = remaining - seg
+
+        # Absorb tiny leftover into this step to avoid a buffer
+        if 0 < leftover < min_seg_s:
+            seg = remaining
+
+        flow = fixed_flow if flow_mode == "fixed" else random.choice(flow_vary_list)
+        sequence.append({
+            "concentration": pick_conc(),
+            "flow_rate":     flow,
+            "duration_sec":  seg,
+            "fixed_start":   False,
+            "is_buffer":     False,
+        })
+        remaining -= seg
+
+    return sequence
+
+
+def conc_color(conc):
+    palette = {
+        "Air":      ("#E0F2FE", "#0369A1"),
+        "100 ppm":  ("#D1FAE5", "#065F46"),
+        "1000 ppm": ("#FEF3C7", "#92400E"),
+        "5000 ppm": ("#FEE2E2", "#991B1B"),
+        "1%":       ("#EDE9FE", "#5B21B6"),
+        "2%":       ("#FCE7F3", "#9D174D"),
+    }
+    return palette.get(conc, ("#F1F5F9", "#334155"))
+
+
+# ─── Validation Dialog ────────────────────────────────────────────────────────
+
+class ValidationDialog(tk.Toplevel):
+    def __init__(self, parent, result: ValidationResult):
+        super().__init__(parent)
+        self.title("Input Validation")
+        self.resizable(False, False)
+        self.grab_set()
+        self.configure(bg=COLORS["bg"])
+        self._proceed = False
+        self._build(result)
+        self.update_idletasks()
+        pw = parent.winfo_width();  ph = parent.winfo_height()
+        px = parent.winfo_rootx(); py = parent.winfo_rooty()
+        w  = self.winfo_width();   h  = self.winfo_height()
+        self.geometry(f"+{px + pw//2 - w//2}+{py + ph//2 - h//2}")
+        self.wait_window()
+
+    def _build(self, result):
+        pad = tk.Frame(self, bg=COLORS["bg"], padx=18, pady=14)
+        pad.pack(fill="both", expand=True)
+
+        has_err  = bool(result.errors)
+        has_warn = bool(result.warnings)
+
+        if has_err:
+            self._block(pad, "\u26d4  Cannot Generate \u2014 Please Fix",
+                        result.errors,
+                        COLORS["err_bg"], COLORS["err_border"],
+                        COLORS["err_text"], COLORS["danger"])
+
+        if has_warn:
+            if has_err:
+                tk.Frame(pad, height=8, bg=COLORS["bg"]).pack()
+            self._block(pad, "\u26a0\ufe0f  Warnings",
+                        result.warnings,
+                        COLORS["warn_bg"], COLORS["warn_border"],
+                        COLORS["warn_text"], COLORS["warning"])
+
+        tk.Frame(pad, height=10, bg=COLORS["bg"]).pack()
+        btn_row = tk.Frame(pad, bg=COLORS["bg"])
+        btn_row.pack(fill="x")
+
+        if has_err:
+            tk.Button(btn_row, text="OK \u2014 Go Back and Fix",
+                      font=("Segoe UI", 9, "bold"),
+                      bg=COLORS["danger"], fg="white",
+                      activebackground="#DC2626", relief="flat",
+                      cursor="hand2", padx=12, pady=5,
+                      command=self.destroy).pack(side="right")
+        else:
+            # warnings only
+            tk.Button(btn_row, text="Cancel",
+                      font=("Segoe UI", 9), bg=COLORS["border"],
+                      fg=COLORS["text"], relief="flat", cursor="hand2",
+                      padx=12, pady=5,
+                      command=self.destroy).pack(side="right", padx=(4, 0))
+            tk.Button(btn_row, text="Generate Anyway",
+                      font=("Segoe UI", 9, "bold"),
+                      bg=COLORS["warning"], fg="white",
+                      activebackground="#D97706", relief="flat",
+                      cursor="hand2", padx=12, pady=5,
+                      command=self._do_proceed).pack(side="right")
+
+    def _block(self, parent, title, items, bg, border, fg, title_fg):
+        outer = tk.Frame(parent, bg=border, padx=1, pady=1)
+        outer.pack(fill="x")
+        inner = tk.Frame(outer, bg=bg, padx=12, pady=8)
+        inner.pack(fill="x")
+        tk.Label(inner, text=title, font=("Segoe UI", 9, "bold"),
+                 bg=bg, fg=title_fg, anchor="w").pack(fill="x", pady=(0, 5))
+        for item in items:
+            row = tk.Frame(inner, bg=bg)
+            row.pack(fill="x", pady=2)
+            tk.Label(row, text="\u2022", font=("Segoe UI", 9, "bold"),
+                     bg=bg, fg=fg, width=2).pack(side="left", anchor="n")
+            tk.Label(row, text=item, font=("Segoe UI", 9),
+                     bg=bg, fg=fg, anchor="w", justify="left",
+                     wraplength=430).pack(side="left", fill="x", expand=True)
+
+    def _do_proceed(self):
+        self._proceed = True
+        self.destroy()
+
+
+# ─── Main Application ─────────────────────────────────────────────────────────
+
+class GasTestApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Gas Sensor Testing Environment")
+        self.geometry("1280x720")
+        self.minsize(900, 580)
+        self.configure(bg=COLORS["bg"])
+
+        self._sequence      = []
+        self._timer_running = False
+        self._timer_thread  = None
+        self._current_idx   = 0
+        self._paused        = False
+
+        self._build_ui()
+
+    # ────────────────────────────────────────────────────────────────────────
+    # UI skeleton
+    # ────────────────────────────────────────────────────────────────────────
+
+    def _build_ui(self):
+        hdr = tk.Frame(self, bg=COLORS["header_bg"], height=40)
+        hdr.pack(fill="x")
+        hdr.pack_propagate(False)
+        tk.Label(hdr, text="MNST Gas Sensor Testing Environment",
+                 font=FONT_TITLE, bg=COLORS["header_bg"],
+                 fg=COLORS["header_fg"], padx=14).pack(side="left", fill="y")
+        tk.Label(hdr, text="Randomised Sequence Generator",
+                 font=FONT_SMALL, bg=COLORS["header_bg"],
+                 fg="#94A3B8", padx=14).pack(side="right", fill="y")
+
+        content = tk.Frame(self, bg=COLORS["bg"])
+        content.pack(fill="both", expand=True)
+        self._build_sidebar(content)
+        self._build_right_panel(content)
+
+    # ────────────────────────────────────────────────────────────────────────
+    # Sidebar (tabbed)
+    # ────────────────────────────────────────────────────────────────────────
+
+    def _build_sidebar(self, parent):
+        sidebar = tk.Frame(parent, bg=COLORS["panel"], width=295,
+                           highlightbackground=COLORS["border"],
+                           highlightthickness=1)
+        sidebar.pack(side="left", fill="y")
+        sidebar.pack_propagate(False)
+
+        style = ttk.Style()
+        style.theme_use("default")
+        style.configure("Sidebar.TNotebook", background=COLORS["bg"],
+                        borderwidth=0, tabmargins=[0, 0, 0, 0])
+        style.configure("Sidebar.TNotebook.Tab",
+                        background=COLORS["bg"],
+                        foreground=COLORS["text_muted"],
+                        font=("Segoe UI", 8, "bold"),
+                        padding=[12, 5], borderwidth=0)
+        style.map("Sidebar.TNotebook.Tab",
+                  background=[("selected", COLORS["panel"])],
+                  foreground=[("selected", COLORS["accent"])],
+                  expand=[("selected", [0, 0, 0, 0])])
+
+        nb = ttk.Notebook(sidebar, style="Sidebar.TNotebook")
+        nb.pack(fill="both", expand=True)
+
+        # ── Tab 1 : Config ────────────────────────────────────────────────
+        cfg_outer = tk.Frame(nb, bg=COLORS["panel"])
+        nb.add(cfg_outer, text="\u2699  Config")
+
+        cfg_canvas = tk.Canvas(cfg_outer, bg=COLORS["panel"],
+                               highlightthickness=0, bd=0)
+        cfg_scroll = ttk.Scrollbar(cfg_outer, orient="vertical",
+                                   command=cfg_canvas.yview)
+        self._cfg_inner = tk.Frame(cfg_canvas, bg=COLORS["panel"])
+        self._cfg_inner.bind("<Configure>",
+            lambda e: cfg_canvas.configure(
+                scrollregion=cfg_canvas.bbox("all")))
+        cfg_canvas.create_window((0, 0), window=self._cfg_inner, anchor="nw")
+        cfg_canvas.configure(yscrollcommand=cfg_scroll.set)
+        cfg_canvas.pack(side="left", fill="both", expand=True)
+        cfg_scroll.pack(side="right", fill="y")
+        cfg_canvas.bind("<Enter>",
+            lambda e: cfg_canvas.bind_all("<MouseWheel>",
+                lambda ev: cfg_canvas.yview_scroll(
+                    int(-1*(ev.delta/120)), "units")))
+        cfg_canvas.bind("<Leave>",
+            lambda e: cfg_canvas.unbind_all("<MouseWheel>"))
+
+        self._build_config_form(self._cfg_inner)
+
+        # ── Tab 2 : Converter ─────────────────────────────────────────────
+        calc_frame = tk.Frame(nb, bg=COLORS["panel"])
+        nb.add(calc_frame, text="\U0001f550  Converter")
+        self._build_calculator_tab(calc_frame)
+
+    # ── Section header ───────────────────────────────────────────────────────
+
+    def _section(self, parent, title):
+        f = tk.Frame(parent, bg=COLORS["panel"])
+        f.pack(fill="x", padx=10, pady=(8, 2))
+        tk.Label(f, text=title.upper(), font=("Segoe UI", 7, "bold"),
+                 bg=COLORS["panel"], fg=COLORS["text_muted"],
+                 anchor="w").pack(fill="x")
+        tk.Frame(f, height=1, bg=COLORS["border"]).pack(fill="x", pady=(2, 0))
+
+    # ── Time entry row (value + unit dropdown) ───────────────────────────────
+
+    def _time_entry_row(self, parent, label, default_val, default_unit):
+        row = tk.Frame(parent, bg=COLORS["panel"])
+        row.pack(fill="x", padx=10, pady=2)
+        tk.Label(row, text=label, font=FONT_BODY,
+                 bg=COLORS["panel"], fg=COLORS["text"],
+                 anchor="w").pack(side="left", fill="x", expand=True)
+        unit_var = tk.StringVar(value=default_unit)
+        ttk.Combobox(row, textvariable=unit_var, values=TIME_UNITS,
+                     width=7, state="readonly").pack(side="right", padx=(2, 0))
+        val_var = tk.StringVar(value=str(default_val))
+        tk.Entry(row, textvariable=val_var, font=FONT_MONO, width=6,
+                 relief="flat", bg=COLORS["bg"], fg=COLORS["text"],
+                 insertbackground=COLORS["accent"], highlightthickness=1,
+                 highlightcolor=COLORS["accent"],
+                 highlightbackground=COLORS["border"]
+                 ).pack(side="right", padx=(0, 3))
+        return val_var, unit_var
+
+    # ── Config form ──────────────────────────────────────────────────────────
+
+    def _build_config_form(self, parent):
+        self._section(parent, "Test Duration")
+        self._total_val,   self._total_unit   = self._time_entry_row(
+            parent, "Total duration",  3600, "seconds")
+        self._minseg_val,  self._minseg_unit  = self._time_entry_row(
+            parent, "Min segment",      120, "seconds")
+        self._maxseg_val,  self._maxseg_unit  = self._time_entry_row(
+            parent, "Max segment",      600, "seconds")
+
+        self._section(parent, "Initial Air Purge")
+        self._airinit_val, self._airinit_unit = self._time_entry_row(
+            parent, "Air duration at start", 120, "seconds")
+
+        # Air probability
+        prob_row = tk.Frame(parent, bg=COLORS["panel"])
+        prob_row.pack(fill="x", padx=10, pady=(5, 0))
+        tk.Label(prob_row, text="Air probability in random steps:",
+                 font=FONT_SMALL, bg=COLORS["panel"],
+                 fg=COLORS["text"], anchor="w").pack(side="left")
+        self._air_prob_lbl = tk.Label(prob_row, text="0.20",
+                                      font=("Segoe UI", 8, "bold"),
+                                      width=4, bg=COLORS["panel"],
+                                      fg=COLORS["accent"])
+        self._air_prob_lbl.pack(side="right")
+        self._air_prob_var = tk.DoubleVar(value=0.20)
+        ttk.Scale(parent, from_=0.0, to=1.0, orient="horizontal",
+                  variable=self._air_prob_var,
+                  command=lambda v: self._air_prob_lbl.config(
+                      text=f"{float(v):.2f}")
+                  ).pack(fill="x", padx=12, pady=(2, 0))
+        tk.Label(parent,
+                 text="0 = never Air in random steps \u00b7 1 = always Air",
+                 font=("Segoe UI", 7), bg=COLORS["panel"],
+                 fg=COLORS["text_muted"]).pack(anchor="w", padx=12, pady=(0, 4))
+
+        # Concentrations
+        self._section(parent, "Concentrations to include")
+        self._conc_vars = {}
+        grid_c = tk.Frame(parent, bg=COLORS["panel"])
+        grid_c.pack(fill="x", padx=14, pady=2)
+        for i, c in enumerate(CONCENTRATIONS):
+            var = tk.BooleanVar(value=True)
+            self._conc_vars[c] = var
+            tk.Checkbutton(grid_c, text=c, variable=var, font=FONT_SMALL,
+                           bg=COLORS["panel"], fg=COLORS["text"],
+                           activebackground=COLORS["panel"],
+                           selectcolor=COLORS["accent_light"],
+                           anchor="w").grid(row=i//2, column=i%2,
+                                            sticky="w", padx=2)
+
+        # Flow rate
+        self._section(parent, "Flow Rate")
+        self._flow_mode = tk.StringVar(value="fixed")
+        fr_frame = tk.Frame(parent, bg=COLORS["panel"])
+        fr_frame.pack(fill="x", padx=10, pady=2)
+        tk.Radiobutton(fr_frame, text="Fixed flow rate",
+                       variable=self._flow_mode, value="fixed",
+                       command=self._toggle_flow_mode,
+                       bg=COLORS["panel"], fg=COLORS["text"],
+                       activebackground=COLORS["panel"],
+                       selectcolor=COLORS["accent_light"],
+                       font=FONT_BODY).pack(anchor="w")
+
+        fixed_row = tk.Frame(parent, bg=COLORS["panel"])
+        fixed_row.pack(fill="x", padx=22, pady=(0, 2))
+        tk.Label(fixed_row, text="Flow (sccm):", font=FONT_SMALL,
+                 bg=COLORS["panel"], fg=COLORS["text"]).pack(side="left")
+        self._fixed_flow_var = tk.IntVar(value=200)
+        self._fixed_flow_cb  = ttk.Combobox(
+            fixed_row, textvariable=self._fixed_flow_var,
+            values=FLOW_RATES, width=7, state="readonly")
+        self._fixed_flow_cb.pack(side="right")
+
+        tk.Radiobutton(fr_frame, text="Varying flow rate",
+                       variable=self._flow_mode, value="varying",
+                       command=self._toggle_flow_mode,
+                       bg=COLORS["panel"], fg=COLORS["text"],
+                       activebackground=COLORS["panel"],
+                       selectcolor=COLORS["accent_light"],
+                       font=FONT_BODY).pack(anchor="w")
+        tk.Label(parent, text="Select flow rates to include:",
+                 font=("Segoe UI", 7), bg=COLORS["panel"],
+                 fg=COLORS["text_muted"]).pack(anchor="w", padx=22)
+
+        self._flow_vars = {}
+        grid = tk.Frame(parent, bg=COLORS["panel"])
+        grid.pack(fill="x", padx=22, pady=2)
+        for i, fr in enumerate(FLOW_RATES):
+            var = tk.BooleanVar(value=True)
+            self._flow_vars[fr] = var
+            cb = tk.Checkbutton(grid, text=str(fr), variable=var,
+                                font=("Segoe UI", 7), bg=COLORS["panel"],
+                                fg=COLORS["text"],
+                                activebackground=COLORS["panel"],
+                                selectcolor=COLORS["accent_light"],
+                                state="disabled")
+            cb.grid(row=i//2, column=i%2, sticky="w", padx=2)
+            self._flow_vars[fr]._cb = cb
+        self._toggle_flow_mode()
+
+        # Generate button
+        pad = tk.Frame(parent, bg=COLORS["panel"])
+        pad.pack(fill="x", padx=10, pady=(12, 4))
+        tk.Button(pad, text="\u26a1  Generate Test Sequence",
+                  font=("Segoe UI", 10, "bold"),
+                  bg=COLORS["accent"], fg="white",
+                  activebackground=COLORS["accent_dark"],
+                  activeforeground="white", relief="flat",
+                  cursor="hand2", padx=8, pady=8,
+                  command=self._generate, wraplength=240).pack(fill="x")
+        tk.Frame(parent, height=10, bg=COLORS["panel"]).pack()
+
+    def _toggle_flow_mode(self):
+        fixed = self._flow_mode.get() == "fixed"
+        self._fixed_flow_cb.config(state="readonly" if fixed else "disabled")
+        for var in self._flow_vars.values():
+            var._cb.config(state="disabled" if fixed else "normal")
+
+    # ── Converter tab ────────────────────────────────────────────────────────
+
+    def _build_calculator_tab(self, parent):
+        outer = tk.Frame(parent, bg=COLORS["panel"])
+        outer.pack(fill="both", expand=True, padx=14, pady=14)
+
+        tk.Label(outer, text="Time Unit Converter",
+                 font=("Segoe UI", 11, "bold"),
+                 bg=COLORS["panel"], fg=COLORS["calc_title"]).pack(anchor="w")
+        tk.Label(outer,
+                 text="Enter a value and its unit to see\nequivalents in all other units.",
+                 font=FONT_SMALL, bg=COLORS["panel"],
+                 fg=COLORS["text_muted"], justify="left").pack(anchor="w", pady=(2, 12))
+
+        # Input card
+        inp_card  = tk.Frame(outer, bg=COLORS["calc_bg"],
+                             highlightbackground=COLORS["calc_border"],
+                             highlightthickness=1)
+        inp_card.pack(fill="x", pady=(0, 10))
+        inp_inner = tk.Frame(inp_card, bg=COLORS["calc_bg"], padx=12, pady=10)
+        inp_inner.pack(fill="x")
+        tk.Label(inp_inner, text="Input value", font=FONT_SMALL,
+                 bg=COLORS["calc_bg"], fg=COLORS["text_muted"]).pack(anchor="w")
+        e_row = tk.Frame(inp_inner, bg=COLORS["calc_bg"])
+        e_row.pack(fill="x", pady=(4, 0))
+        self._calc_val = tk.StringVar()
+        e = tk.Entry(e_row, textvariable=self._calc_val,
+                     font=("Consolas", 13), width=9, relief="flat",
+                     bg=COLORS["panel"], fg=COLORS["text"],
+                     insertbackground=COLORS["accent"], highlightthickness=1,
+                     highlightcolor=COLORS["accent"],
+                     highlightbackground=COLORS["calc_border"])
+        e.pack(side="left", padx=(0, 8))
+        e.bind("<KeyRelease>", lambda _: self._run_calc())
+        self._calc_unit = tk.StringVar(value="seconds")
+        cb = ttk.Combobox(e_row, textvariable=self._calc_unit,
+                          values=TIME_UNITS, width=8, state="readonly")
+        cb.pack(side="left")
+        cb.bind("<<ComboboxSelected>>", lambda _: self._run_calc())
+
+        # Results card
+        res_card  = tk.Frame(outer, bg=COLORS["panel"],
+                             highlightbackground=COLORS["border"],
+                             highlightthickness=1)
+        res_card.pack(fill="x", pady=(0, 8))
+        res_inner = tk.Frame(res_card, bg=COLORS["panel"], padx=12, pady=10)
+        res_inner.pack(fill="x")
+        tk.Label(res_inner, text="Conversions", font=FONT_SMALL,
+                 bg=COLORS["panel"], fg=COLORS["text_muted"]).pack(anchor="w", pady=(0, 6))
+
+        self._calc_results = {}
+        for uid, ulabel, usuffix in [("seconds","Seconds","s"),
+                                      ("minutes","Minutes","min"),
+                                      ("hours",  "Hours",  "hr")]:
+            row = tk.Frame(res_inner, bg=COLORS["panel"])
+            row.pack(fill="x", pady=3)
+            lf = tk.Frame(row, bg=COLORS["bg"],
+                          highlightbackground=COLORS["border"],
+                          highlightthickness=1, padx=6, pady=2)
+            lf.pack(side="left")
+            tk.Label(lf, text=ulabel, font=("Segoe UI", 8, "bold"),
+                     bg=COLORS["bg"], fg=COLORS["text_muted"],
+                     width=7, anchor="w").pack()
+            val_lbl = tk.Label(row, text="\u2014",
+                               font=("Consolas", 12, "bold"),
+                               bg=COLORS["panel"], fg=COLORS["calc_title"],
+                               anchor="w")
+            val_lbl.pack(side="left", padx=(10, 4))
+            tk.Label(row, text=usuffix, font=FONT_SMALL,
+                     bg=COLORS["panel"], fg=COLORS["text_muted"]).pack(side="left")
+            copy_btn = tk.Button(row, text="\u2192 use",
+                                 font=("Segoe UI", 7),
+                                 bg=COLORS["accent_light"], fg=COLORS["accent_dark"],
+                                 activebackground=COLORS["accent"],
+                                 activeforeground="white", relief="flat",
+                                 cursor="hand2", padx=5, pady=1)
+            copy_btn.pack(side="right", padx=(0, 2))
+            self._calc_results[uid] = {"label": val_lbl, "raw": None, "btn": copy_btn}
+
+        for uid in self._calc_results:
+            self._calc_results[uid]["btn"].config(
+                command=lambda u=uid: self._copy_calc(u))
+
+        self._calc_err = tk.Label(outer, text="", font=FONT_SMALL,
+                                  bg=COLORS["panel"], fg=COLORS["danger"],
+                                  anchor="w")
+        self._calc_err.pack(fill="x")
+        tk.Label(outer,
+                 text="Tip: updates live as you type.\n"
+                      "'\u2192 use' copies that value back to the input.",
+                 font=("Segoe UI", 7), bg=COLORS["panel"],
+                 fg=COLORS["text_muted"], justify="left").pack(anchor="w", pady=(8, 0))
+
+    def _run_calc(self):
+        raw  = self._calc_val.get().strip()
+        unit = self._calc_unit.get()
+        if not raw:
+            self._calc_err.config(text="")
+            for d in self._calc_results.values():
+                d["label"].config(text="\u2014"); d["raw"] = None
+            return
+        try:
+            v = float(raw)
+            if v < 0:
+                raise ValueError
+        except ValueError:
+            self._calc_err.config(text="\u26a0  Enter a valid non-negative number.")
+            for d in self._calc_results.values():
+                d["label"].config(text="\u2014"); d["raw"] = None
+            return
+        self._calc_err.config(text="")
+        total_s = to_seconds_float(v, unit)
+        conv    = {"seconds": total_s,
+                   "minutes": total_s / 60,
+                   "hours":   total_s / 3600}
+        def fmt(x):
+            return str(int(x)) if x == int(x) else f"{x:g}"
+        for uid, d in self._calc_results.items():
+            d["raw"] = conv[uid]; d["label"].config(text=fmt(conv[uid]))
+
+    def _copy_calc(self, uid):
+        d = self._calc_results.get(uid)
+        if d and d["raw"] is not None:
+            v = d["raw"]
+            self._calc_val.set(str(int(v)) if v == int(v) else f"{v:g}")
+            self._calc_unit.set(uid)
+            self._run_calc()
+
+    # ────────────────────────────────────────────────────────────────────────
+    # Right panel
+    # ────────────────────────────────────────────────────────────────────────
+
+    def _build_right_panel(self, parent):
+        right = tk.Frame(parent, bg=COLORS["bg"])
+        right.pack(side="left", fill="both", expand=True)
+
+        card = tk.Frame(right, bg=COLORS["panel"],
+                        highlightbackground=COLORS["border"],
+                        highlightthickness=1)
+        card.pack(fill="x", padx=10, pady=(8, 4))
+        self._build_current_card(card)
+
+        tbl = tk.Frame(right, bg=COLORS["panel"],
+                       highlightbackground=COLORS["border"],
+                       highlightthickness=1)
+        tbl.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+
+        hdr = tk.Frame(tbl, bg=COLORS["header_bg"], height=28)
+        hdr.pack(fill="x"); hdr.pack_propagate(False)
+        tk.Label(hdr, text="Test Sequence", font=FONT_HEADER,
+                 bg=COLORS["header_bg"], fg=COLORS["header_fg"],
+                 padx=10).pack(side="left", fill="y")
+        self._seq_count_lbl = tk.Label(hdr, text="", font=FONT_SMALL,
+                                       bg=COLORS["header_bg"],
+                                       fg="#94A3B8", padx=10)
+        self._seq_count_lbl.pack(side="right", fill="y")
+
+        th = tk.Frame(tbl, bg=COLORS["row_alt"])
+        th.pack(fill="x")
+        for name, w, anc in zip(
+                ["#", "Concentration", "Flow (sccm)", "Duration (sec)", "Status"],
+                [3, 14, 13, 14, 9],
+                ["center", "w", "center", "center", "center"]):
+            tk.Label(th, text=name, font=("Segoe UI", 7, "bold"),
+                     bg=COLORS["row_alt"], fg=COLORS["text_muted"],
+                     width=w, anchor=anc, pady=3).pack(side="left")
+
+        sc = tk.Frame(tbl, bg=COLORS["panel"])
+        sc.pack(fill="both", expand=True)
+        self._table_canvas = tk.Canvas(sc, bg=COLORS["panel"],
+                                       highlightthickness=0)
+        vs = ttk.Scrollbar(sc, orient="vertical",
+                           command=self._table_canvas.yview)
+        self._rows_frame = tk.Frame(self._table_canvas, bg=COLORS["panel"])
+        self._rows_frame.bind("<Configure>",
+            lambda e: self._table_canvas.configure(
+                scrollregion=self._table_canvas.bbox("all")))
+        self._table_canvas.create_window(
+            (0, 0), window=self._rows_frame, anchor="nw")
+        self._table_canvas.configure(yscrollcommand=vs.set)
+        self._table_canvas.pack(side="left", fill="both", expand=True)
+        vs.pack(side="right", fill="y")
+        self._table_canvas.bind("<Enter>",
+            lambda e: self._table_canvas.bind_all("<MouseWheel>",
+                lambda ev: self._table_canvas.yview_scroll(
+                    int(-1*(ev.delta/120)), "units")))
+        self._table_canvas.bind("<Leave>",
+            lambda e: self._table_canvas.unbind_all("<MouseWheel>"))
+
+    def _build_current_card(self, parent):
+        r1 = tk.Frame(parent, bg=COLORS["panel"])
+        r1.pack(fill="x", padx=10, pady=(6, 2))
+        tk.Label(r1, text="CURRENT STEP", font=("Segoe UI", 7, "bold"),
+                 bg=COLORS["panel"], fg=COLORS["text_muted"]).pack(side="left")
+
+        ctrl = tk.Frame(r1, bg=COLORS["panel"])
+        ctrl.pack(side="right")
+        bkw = dict(font=("Segoe UI", 8, "bold"), relief="flat",
+                   cursor="hand2", padx=7, pady=3)
+        self._start_btn = tk.Button(ctrl, text="\u25b6  Start",
+                                    bg=COLORS["success"], fg="white",
+                                    activebackground="#059669",
+                                    command=self._start_timer, **bkw)
+        self._start_btn.pack(side="left", padx=2)
+        self._pause_btn = tk.Button(ctrl, text="\u23f8  Pause",
+                                    bg=COLORS["warning"], fg="white",
+                                    activebackground="#D97706",
+                                    command=self._toggle_pause,
+                                    state="disabled", **bkw)
+        self._pause_btn.pack(side="left", padx=2)
+        self._stop_btn  = tk.Button(ctrl, text="\u23f9  Stop",
+                                    bg=COLORS["danger"], fg="white",
+                                    activebackground="#DC2626",
+                                    command=self._stop_timer,
+                                    state="disabled", **bkw)
+        self._stop_btn.pack(side="left", padx=2)
+
+        disp = tk.Frame(parent, bg=COLORS["panel"])
+        disp.pack(fill="x", padx=10, pady=(2, 6))
+
+        cw = tk.Frame(disp, bg=COLORS["panel"]); cw.pack(side="left")
+        tk.Label(cw, text="Concentration", font=FONT_SMALL,
+                 bg=COLORS["panel"], fg=COLORS["text_muted"]).pack(anchor="w")
+        self._conc_badge = tk.Label(cw, text="\u2014",
+                                    font=("Segoe UI", 12, "bold"),
+                                    bg=COLORS["tag_bg"], fg=COLORS["tag_fg"],
+                                    padx=10, pady=3)
+        self._conc_badge.pack(anchor="w")
+
+        fw = tk.Frame(disp, bg=COLORS["panel"]); fw.pack(side="left", padx=18)
+        tk.Label(fw, text="Flow Rate", font=FONT_SMALL,
+                 bg=COLORS["panel"], fg=COLORS["text_muted"]).pack(anchor="w")
+        self._flow_disp = tk.Label(fw, text="\u2014 sccm",
+                                   font=FONT_BIG, bg=COLORS["panel"],
+                                   fg=COLORS["text"])
+        self._flow_disp.pack(anchor="w")
+
+        tw = tk.Frame(disp, bg=COLORS["panel"]); tw.pack(side="right")
+        tk.Label(tw, text="Time Remaining", font=FONT_SMALL,
+                 bg=COLORS["panel"], fg=COLORS["text_muted"]).pack(anchor="e")
+        self._timer_lbl = tk.Label(tw, text="0s",
+                                   font=FONT_XLARGE,
+                                   bg=COLORS["panel"], fg=COLORS["accent"])
+        self._timer_lbl.pack(anchor="e")
+
+        self._prog_canvas = tk.Canvas(parent, height=4, bg=COLORS["border"],
+                                      highlightthickness=0)
+        self._prog_canvas.pack(fill="x", padx=10, pady=(0, 4))
+        self._prog_rect = self._prog_canvas.create_rectangle(
+            0, 0, 0, 4, fill=COLORS["accent"], outline="")
+
+        ir = tk.Frame(parent, bg=COLORS["panel"])
+        ir.pack(fill="x", padx=10, pady=(0, 6))
+        self._step_info_lbl = tk.Label(ir,
+                                       text="Generate a sequence to begin.",
+                                       font=FONT_SMALL, bg=COLORS["panel"],
+                                       fg=COLORS["text_muted"])
+        self._step_info_lbl.pack(side="left")
+
+    # ────────────────────────────────────────────────────────────────────────
+    # Sequence generation
+    # ────────────────────────────────────────────────────────────────────────
+
+    def _get_seconds(self, val_var, unit_var) -> int:
+        try:
+            v = float(val_var.get())
+        except Exception:
+            v = 1.0
+        return to_seconds_int(v, unit_var.get())
+
+    def _generate(self):
+        conc_list = [c for c, v in self._conc_vars.items() if v.get()]
+        flow_mode = self._flow_mode.get()
+        flow_vary = [fr for fr, v in self._flow_vars.items() if v.get()]
+
+        result = validate_inputs(
+            self._total_val.get(),   self._total_unit.get(),
+            self._minseg_val.get(),  self._minseg_unit.get(),
+            self._maxseg_val.get(),  self._maxseg_unit.get(),
+            self._airinit_val.get(), self._airinit_unit.get(),
+            conc_list, flow_mode, flow_vary,
+        )
+
+        if result.errors or result.warnings:
+            dlg = ValidationDialog(self, result)
+            # errors: dlg._proceed stays False → always return
+            # warnings only: return only if user cancelled
+            if not dlg._proceed and (result.errors or result.warnings):
+                return
+
+        total_s    = self._get_seconds(self._total_val,   self._total_unit)
+        min_s      = self._get_seconds(self._minseg_val,  self._minseg_unit)
+        max_s      = self._get_seconds(self._maxseg_val,  self._maxseg_unit)
+        air_init_s = self._get_seconds(self._airinit_val, self._airinit_unit)
+        air_prob   = round(self._air_prob_var.get(), 2)
+        fixed_flow = self._fixed_flow_var.get()
+
+        self._stop_timer()
+        self._sequence = generate_test_sequence(
+            total_s, conc_list, flow_mode, fixed_flow, flow_vary,
+            min_s, max_s, air_init_s, air_prob)
+
+        self._current_idx = 0
+        self._render_table()
+        self._update_current_display(0)
+
+        total_sec_actual = sum(s["duration_sec"] for s in self._sequence)
+        buf_n = sum(1 for s in self._sequence if s.get("is_buffer"))
+        buf_note = f"  \u00b7  {buf_n} buffer" if buf_n else ""
+        self._seq_count_lbl.config(
+            text=f"{len(self._sequence)} steps \u00b7 {fmt_sec(total_sec_actual)} total{buf_note}")
+        self._start_btn.config(state="normal")
+
+    # ── Table rendering ──────────────────────────────────────────────────────
+
+    def _render_table(self):
+        for w in self._rows_frame.winfo_children():
+            w.destroy()
+        self._row_widgets = []
+
+        for i, step in enumerate(self._sequence):
+            is_buf   = step.get("is_buffer", False)
+            dur_s    = step["duration_sec"]
+            is_fixed = step.get("fixed_start", False)
+
+            if is_buf:
+                bg  = COLORS["buffer_bg"]
+                row = tk.Frame(self._rows_frame, bg=bg,
+                               highlightbackground=COLORS["buffer_border"],
+                               highlightthickness=1)
+                row.pack(fill="x", pady=1)
+                tk.Label(row, text=str(i+1), font=FONT_SMALL,
+                         bg=bg, fg=COLORS["buffer_fg"],
+                         width=3, anchor="center", pady=4).pack(side="left")
+                tk.Label(row, text="\u23f1 Buffer (Air)",
+                         font=("Segoe UI", 8, "bold"),
+                         bg=COLORS["buffer_badge"], fg=COLORS["buffer_fg"],
+                         padx=5, pady=2).pack(side="left", padx=3)
+                tk.Frame(row, width=20, bg=bg).pack(side="left")
+                tk.Label(row, text=str(step["flow_rate"]),
+                         font=FONT_MONO, bg=bg, fg=COLORS["buffer_fg"],
+                         width=13, anchor="center").pack(side="left")
+                tk.Label(row, text=f"{dur_s}  \u2190 buffer",
+                         font=("Segoe UI", 8, "bold"),
+                         bg=bg, fg=COLORS["buffer_fg"],
+                         width=14, anchor="center").pack(side="left")
+                status_lbl = tk.Label(row, text="\u2014", font=FONT_SMALL,
+                                      bg=bg, fg=COLORS["buffer_fg"],
+                                      width=9, anchor="center")
+                status_lbl.pack(side="left")
+            else:
+                bg     = COLORS["panel"] if i % 2 == 0 else COLORS["row_alt"]
+                row    = tk.Frame(self._rows_frame, bg=bg)
+                row.pack(fill="x")
+                c_bg, c_fg = conc_color(step["concentration"])
+                badge  = step["concentration"] + (" \U0001f512" if is_fixed else "")
+                tk.Label(row, text=str(i+1), font=FONT_SMALL,
+                         bg=bg, fg=COLORS["text_muted"],
+                         width=3, anchor="center", pady=4).pack(side="left")
+                tk.Label(row, text=badge, font=("Segoe UI", 8, "bold"),
+                         bg=c_bg, fg=c_fg,
+                         padx=5, pady=2).pack(side="left", padx=3)
+                tk.Frame(row, width=20, bg=bg).pack(side="left")
+                tk.Label(row, text=str(step["flow_rate"]),
+                         font=FONT_MONO, bg=bg, fg=COLORS["text"],
+                         width=13, anchor="center").pack(side="left")
+                tk.Label(row, text=str(dur_s),
+                         font=FONT_MONO, bg=bg, fg=COLORS["text"],
+                         width=14, anchor="center").pack(side="left")
+                status_lbl = tk.Label(row, text="\u2014", font=FONT_SMALL,
+                                      bg=bg, fg=COLORS["text_muted"],
+                                      width=9, anchor="center")
+                status_lbl.pack(side="left")
+
+            self._row_widgets.append({
+                "frame":     row,
+                "status":    status_lbl,
+                "bg":        bg,
+                "is_buffer": is_buf,
+            })
+
+    # ── Timer ────────────────────────────────────────────────────────────────
+
+    def _update_current_display(self, idx):
+        if idx >= len(self._sequence):
+            self._conc_badge.config(text="Done \u2713",
+                                    bg=COLORS["green_light"],
+                                    fg=COLORS["green_dark"])
+            self._flow_disp.config(text="\u2014")
+            self._timer_lbl.config(text="0s", fg=COLORS["success"])
+            self._step_info_lbl.config(
+                text=f"Sequence complete! {len(self._sequence)} steps finished.")
+            self._prog_canvas.coords(self._prog_rect, 0, 0,
+                                     self._prog_canvas.winfo_width(), 4)
+            return
+
+        step   = self._sequence[idx]
+        is_buf = step.get("is_buffer", False)
+        dur_s  = step["duration_sec"]
+
+        if is_buf:
+            self._conc_badge.config(text="\u23f1 Buffer (Air)",
+                                    bg=COLORS["buffer_badge"],
+                                    fg=COLORS["buffer_fg"])
+            self._timer_lbl.config(fg=COLORS["buffer_border"])
+            note = "  \u23f1 Buffer \u2014 fills remaining time"
+        else:
+            c_bg, c_fg = conc_color(step["concentration"])
+            self._conc_badge.config(text=step["concentration"],
+                                    bg=c_bg, fg=c_fg)
+            self._timer_lbl.config(fg=COLORS["accent"])
+            note = "  \U0001f512 Fixed start" if step.get("fixed_start") else ""
+
+        self._flow_disp.config(text=f"{step['flow_rate']} sccm")
+        self._timer_lbl.config(text=f"{dur_s}s")
+        self._step_info_lbl.config(
+            text=f"Step {idx+1} of {len(self._sequence)}  \u00b7  "
+                 f"Duration: {fmt_sec(dur_s)}{note}")
+
+    def _start_timer(self):
+        if not self._sequence or self._timer_running:
+            return
+        self._timer_running = True
+        self._paused        = False
+        self._current_idx   = 0
+        self._update_current_display(0)
+        self._reset_row_statuses()
+        self._start_btn.config(state="disabled")
+        self._pause_btn.config(state="normal")
+        self._stop_btn.config(state="normal")
+        self._timer_thread = threading.Thread(
+            target=self._run_timer, daemon=True)
+        self._timer_thread.start()
+
+    def _run_timer(self):
+        idx = 0
+        while idx < len(self._sequence) and self._timer_running:
+            step      = self._sequence[idx]
+            total_s   = step["duration_sec"]
+            elapsed   = 0.0
+            self.after(0, self._set_row_active, idx)
+            while elapsed < total_s and self._timer_running:
+                if not self._paused:
+                    time.sleep(0.1)
+                    elapsed += 0.1
+                    self.after(0, self._tick_ui,
+                               total_s - elapsed, elapsed / total_s, idx)
+                else:
+                    time.sleep(0.1)
+            if self._timer_running:
+                self.after(0, self._mark_row_done, idx)
+                idx += 1
+                self._current_idx = idx
+                if idx < len(self._sequence):
+                    self.after(0, self._update_current_display, idx)
+        if self._timer_running:
+            self.after(0, self._update_current_display, len(self._sequence))
+            self.after(0, self._on_sequence_complete)
+
+    def _tick_ui(self, remaining, pct, idx):
+        self._timer_lbl.config(text=f"{max(0, int(remaining))}s")
+        w = self._prog_canvas.winfo_width()
+        self._prog_canvas.coords(self._prog_rect, 0, 0, int(w * pct), 4)
+
+    def _set_row_active(self, idx):
+        if idx >= len(self._row_widgets):
+            return
+        rw     = self._row_widgets[idx]
+        is_buf = rw.get("is_buffer", False)
+        a_bg   = COLORS["buffer_bg"]    if is_buf else COLORS["accent_light"]
+        a_fg   = COLORS["buffer_border"] if is_buf else COLORS["accent"]
+        rw["status"].config(text="\u25b6 Active", fg=a_fg,
+                            font=("Segoe UI", 8, "bold"))
+        rw["frame"].config(bg=a_bg)
+        skip = {conc_color(self._sequence[idx]["concentration"])[0],
+                COLORS["buffer_badge"]}
+        for child in rw["frame"].winfo_children():
+            try:
+                if child["bg"] not in skip:
+                    child.config(bg=a_bg)
+            except Exception:
+                pass
+        self._table_canvas.yview_moveto(
+            max(0, (idx - 2) / max(1, len(self._sequence))))
+
+    def _mark_row_done(self, idx):
+        if idx >= len(self._row_widgets):
+            return
+        rw   = self._row_widgets[idx]
+        bg   = rw["bg"]
+        rw["status"].config(text="\u2713 Done", fg=COLORS["success"],
+                            font=("Segoe UI", 8, "bold"))
+        rw["frame"].config(bg=bg)
+        skip = {conc_color(self._sequence[idx]["concentration"])[0],
+                COLORS["buffer_badge"]}
+        for child in rw["frame"].winfo_children():
+            try:
+                if child["bg"] not in skip:
+                    child.config(bg=bg)
+            except Exception:
+                pass
+
+    def _reset_row_statuses(self):
+        for i, rw in enumerate(self._row_widgets):
+            rw["status"].config(text="\u2014", fg=COLORS["text_muted"],
+                                font=FONT_SMALL)
+            bg = rw["bg"]
+            rw["frame"].config(bg=bg)
+            skip = {conc_color(self._sequence[i]["concentration"])[0],
+                    COLORS["buffer_badge"]}
+            for child in rw["frame"].winfo_children():
+                try:
+                    if child["bg"] not in skip:
+                        child.config(bg=bg)
+                except Exception:
+                    pass
+
+    def _on_sequence_complete(self):
+        self._timer_running = False
+        self._start_btn.config(state="normal")
+        self._pause_btn.config(state="disabled")
+        self._stop_btn.config(state="disabled")
+        messagebox.showinfo("Sequence Complete",
+                            "All test steps have been completed! \U0001f389")
+
+    def _toggle_pause(self):
+        self._paused = not self._paused
+        if self._paused:
+            self._pause_btn.config(text="\u25b6  Resume")
+            self._timer_lbl.config(fg=COLORS["warning"])
+        else:
+            self._pause_btn.config(text="\u23f8  Pause")
+            step = (self._sequence[self._current_idx]
+                    if self._current_idx < len(self._sequence) else None)
+            fg = (COLORS["buffer_border"]
+                  if step and step.get("is_buffer") else COLORS["accent"])
+            self._timer_lbl.config(fg=fg)
+
+    def _stop_timer(self):
+        self._timer_running = False
+        self._paused        = False
+        self._start_btn.config(
+            state="normal" if self._sequence else "disabled")
+        self._pause_btn.config(text="\u23f8  Pause", state="disabled")
+        self._stop_btn.config(state="disabled")
+        self._timer_lbl.config(text="0s", fg=COLORS["accent"])
+        self._prog_canvas.coords(self._prog_rect, 0, 0, 0, 4)
+        if hasattr(self, "_row_widgets"):
+            self._reset_row_statuses()
+        if self._sequence:
+            self._update_current_display(0)
+            self._step_info_lbl.config(
+                text=f"Stopped. {len(self._sequence)} steps ready.")
+
+
+# ─── Entry Point ──────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    app = GasTestApp()
+    app.mainloop()
